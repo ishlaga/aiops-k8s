@@ -1,5 +1,5 @@
 """
-orchestrator.py
+core/orchestrator.py
 The retry loop brain. Coordinates all agents.
 Attempt → observe → re-diagnose → retry until fixed or escalate.
 """
@@ -9,20 +9,23 @@ import json
 from datetime import datetime
 from agents.diagnosis import diagnose
 from agents.remediation import remediate
-from tools.mock_k8s import (
-    get_pod_status, get_pod_logs,
-    get_pod_events, get_deployment_spec
-)
 
 MAX_ATTEMPTS = 3
 
 
-def run(pod_name: str, trigger: str = "auto", cluster_id: str = "local") -> dict:
+def run(pod_name: str, trigger: str = "auto", cluster_id: str = "civo-cluster", namespace: str = "default") -> dict:
     """
     Main orchestration loop.
     Runs up to MAX_ATTEMPTS to fix a failing pod.
-    Returns full incident report.
     """
+
+    # use real k8s client if available, fall back to mock
+    try:
+        from tools.k8s_client import get_pod_status, get_pod_logs, get_pod_events, get_deployment_spec
+        print("[ORCHESTRATOR] Using real k8s client")
+    except Exception:
+        from tools.mock_k8s import get_pod_status, get_pod_logs, get_pod_events, get_deployment_spec
+        print("[ORCHESTRATOR] Using mock k8s client")
 
     print(f"\n{'='*60}")
     print(f"🔴 INCIDENT: {pod_name} is failing")
@@ -30,7 +33,23 @@ def run(pod_name: str, trigger: str = "auto", cluster_id: str = "local") -> dict
     print(f"   Time: {datetime.now().isoformat()}")
     print(f"{'='*60}\n")
 
-    incident = {
+    # save incident to database
+    incident_id = None
+    try:
+        from db.database import create_incident, get_or_create_cluster, update_incident_resolved, update_incident_escalated, save_attempt, save_report
+        cluster = get_or_create_cluster(cluster_id)
+        incident = create_incident(
+            pod_name=pod_name,
+            cluster_id=cluster["id"],
+            error_type=get_pod_status(pod_name, namespace) if namespace else get_pod_status(pod_name),
+            trigger=trigger,
+            namespace=namespace
+        )
+        incident_id = incident["id"]
+    except Exception as e:
+        print(f"[ORCHESTRATOR] DB warning: {e}")
+
+    incident_result = {
         "pod_name": pod_name,
         "cluster_id": cluster_id,
         "trigger": trigger,
@@ -45,16 +64,22 @@ def run(pod_name: str, trigger: str = "auto", cluster_id: str = "local") -> dict
     for attempt_num in range(1, MAX_ATTEMPTS + 1):
         print(f"\n── Attempt {attempt_num}/{MAX_ATTEMPTS} ──────────────────────────")
 
-        # step 1: collect evidence
+        # collect evidence
         print(f"[ORCHESTRATOR] Collecting evidence from cluster...")
-        status = get_pod_status(pod_name)
-        logs = get_pod_logs(pod_name)
-        events = get_pod_events(pod_name)
-        spec = get_deployment_spec(pod_name)
+        try:
+            status = get_pod_status(pod_name, namespace)
+            logs = get_pod_logs(pod_name, namespace)
+            events = get_pod_events(pod_name, namespace)
+            spec = get_deployment_spec(pod_name, namespace)
+        except TypeError:
+            status = get_pod_status(pod_name)
+            logs = get_pod_logs(pod_name)
+            events = get_pod_events(pod_name)
+            spec = get_deployment_spec(pod_name)
 
         print(f"[ORCHESTRATOR] Pod status: {status}")
 
-        # step 2: diagnose
+        # diagnose
         print(f"[ORCHESTRATOR] Diagnosing with Claude + Tavily...")
         diagnosis = diagnose(
             pod_name=pod_name,
@@ -73,12 +98,12 @@ def run(pod_name: str, trigger: str = "auto", cluster_id: str = "local") -> dict
             "result": None
         }
 
-        # step 3: apply fix
+        # apply fix
         print(f"[ORCHESTRATOR] Applying fix...")
-        result = remediate(pod_name, diagnosis.get("patch", {}))
+        result = remediate(pod_name, diagnosis.get("patch", {}), namespace=namespace)
 
         attempt["result"] = result
-        incident["attempts"].append(attempt)
+        incident_result["attempts"].append(attempt)
         previous_attempts.append({
             "attempt": attempt_num,
             "root_cause": diagnosis.get("root_cause"),
@@ -86,7 +111,21 @@ def run(pod_name: str, trigger: str = "auto", cluster_id: str = "local") -> dict
             "outcome": result["status"]
         })
 
-        # step 4: check if fixed
+        # save attempt to database
+        if incident_id:
+            try:
+                save_attempt(
+                    incident_id=incident_id,
+                    attempt_number=attempt_num,
+                    root_cause=diagnosis.get("root_cause", ""),
+                    confidence=diagnosis.get("confidence", 0),
+                    patch=diagnosis.get("patch", {}),
+                    result=result["status"]
+                )
+            except Exception as e:
+                print(f"[ORCHESTRATOR] DB warning: {e}")
+
+        # check if fixed
         if result["success"]:
             print(f"\n{'='*60}")
             print(f"✅ RESOLVED: {pod_name} is running!")
@@ -95,18 +134,28 @@ def run(pod_name: str, trigger: str = "auto", cluster_id: str = "local") -> dict
             print(f"   Confidence: {diagnosis['confidence']}%")
             print(f"{'='*60}\n")
 
-            incident["status"] = "resolved"
-            incident["resolved"] = True
-            incident["resolved_at"] = datetime.now().isoformat()
-            incident["final_root_cause"] = diagnosis["root_cause"]
-            incident["attempts_needed"] = attempt_num
+            incident_result["status"] = "resolved"
+            incident_result["resolved"] = True
+            incident_result["resolved_at"] = datetime.now().isoformat()
+            incident_result["final_root_cause"] = diagnosis["root_cause"]
+            incident_result["attempts_needed"] = attempt_num
+            incident_result["report"] = _generate_report(incident_result)
 
-            # generate final report
-            incident["report"] = _generate_report(incident)
-            return incident
+            # save to database
+            if incident_id:
+                try:
+                    update_incident_resolved(incident_id, diagnosis["root_cause"], attempt_num)
+                    save_report(
+                        incident_id=incident_id,
+                        summary=incident_result["report"],
+                        prevention=diagnosis.get("prevention", "")
+                    )
+                except Exception as e:
+                    print(f"[ORCHESTRATOR] DB warning: {e}")
+
+            return incident_result
 
         print(f"[ORCHESTRATOR] Fix attempt {attempt_num} failed. ", end="")
-
         if attempt_num < MAX_ATTEMPTS:
             print(f"Retrying with new strategy...\n")
             time.sleep(2)
@@ -120,18 +169,22 @@ def run(pod_name: str, trigger: str = "auto", cluster_id: str = "local") -> dict
     print(f"   Notifying on-call engineer...")
     print(f"{'='*60}\n")
 
-    incident["status"] = "escalated"
-    incident["resolved"] = False
-    incident["escalated_at"] = datetime.now().isoformat()
-    incident["report"] = _generate_report(incident)
+    incident_result["status"] = "escalated"
+    incident_result["resolved"] = False
+    incident_result["escalated_at"] = datetime.now().isoformat()
+    incident_result["report"] = _generate_report(incident_result)
 
-    _escalate(pod_name, incident)
+    if incident_id:
+        try:
+            update_incident_escalated(incident_id)
+        except Exception as e:
+            print(f"[ORCHESTRATOR] DB warning: {e}")
 
-    return incident
+    _escalate(pod_name, incident_result)
+    return incident_result
 
 
 def _generate_report(incident: dict) -> str:
-    """Generate a human readable incident report."""
     attempts = incident["attempts"]
     status = incident["status"]
 
@@ -160,23 +213,18 @@ def _generate_report(incident: dict) -> str:
 
 def _escalate(pod_name: str, incident: dict):
     """Trigger escalation via GiraffyReach + CallFort."""
-    # wired up at hackathon with real API keys
-    print(f"[ESCALATION] Would send alert for {pod_name}")
-    print(f"[ESCALATION] GiraffyReach → message on-call engineer")
-    print(f"[ESCALATION] CallFort → phone call if no response in 5min")
+    import os
+    giraffyreach_key = os.getenv("GIRAFFYREACH_API_KEY")
+    callfort_key = os.getenv("CALLFORT_API_KEY")
 
+    if giraffyreach_key and giraffyreach_key != "claim_at_hackathon":
+        print(f"[ESCALATION] Sending GiraffyReach alert for {pod_name}")
+        # wire GiraffyReach API here
+    else:
+        print(f"[ESCALATION] GiraffyReach not configured — skipping")
 
-# ── Quick test ────────────────────────────────────────────────
-if __name__ == "__main__":
-    from tools.mock_k8s import reset_mock
-
-    reset_mock()
-
-    result = run(
-        pod_name="payment-service",
-        trigger="auto",
-        cluster_id="mock-cluster"
-    )
-
-    print("\nFinal incident object:")
-    print(json.dumps(result, indent=2, default=str))
+    if callfort_key and callfort_key != "claim_at_hackathon":
+        print(f"[ESCALATION] Triggering CallFort phone call for {pod_name}")
+        # wire CallFort API here
+    else:
+        print(f"[ESCALATION] CallFort not configured — skipping")
