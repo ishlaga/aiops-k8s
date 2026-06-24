@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: payment-service
+  labels:
+    app: payment-service
+spec:
+  containers:
+  - name: payment-service
+    image: busybox:latest
+    command: ['sh', '-c', 'while true; do dd if=/dev/zero of=/dev/null bs=1M count=100; done']
+    resources:
+      limits:
+        memory: "10Mi"
+        cpu: "100m"

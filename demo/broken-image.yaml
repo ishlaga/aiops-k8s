@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: auth-service
+  labels:
+    app: auth-service
+spec:
+  containers:
+  - name: auth-service
+    image: nginx:nonexistent-broken-tag
+    resources:
+      limits:
+        memory: "256Mi"
+        cpu: "200m"

@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: worker-service
+  labels:
+    app: worker-service
+spec:
+  containers:
+  - name: worker-service
+    image: busybox:latest
+    command: ['sh', '-c', '[ -z "$DATABASE_URL" ] && echo "FATAL: DATABASE_URL not set" && exit 1']
+    resources:
+      limits:
+        memory: "256Mi"
+        cpu: "200m"
+    env:
+    - name: PORT
+      value: "9090"
