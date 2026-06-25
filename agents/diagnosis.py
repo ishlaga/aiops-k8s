@@ -83,7 +83,7 @@ KUBERNETES EVENTS:
 {events}
 
 CURRENT DEPLOYMENT SPEC:
-{json.dumps(deployment_spec, indent=2)}
+{json.dumps(deployment_spec, indent=2, default=str)}
 
 WEB SEARCH RESULTS:
 {search_results}
